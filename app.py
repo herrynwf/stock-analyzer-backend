@@ -12,7 +12,7 @@ app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": ["https://herrynwf.github.io", "http://localhost:8000", "http://127.0.0.1:8000"]}})
 
 # Configuration for simulation testing
-SIMULATION_MODE = True  # Set to True for testing, False for production
+SIMULATION_MODE = False  # Set to True for testing, False for production
 SIMULATION_DATE = "2025-10-01 10:54:00"  # Sep 10, 3:30 PM ET (within past 30 days, market open)
 
 def get_current_time():
