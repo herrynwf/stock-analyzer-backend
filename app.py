@@ -9,11 +9,11 @@ from datetime import datetime, timedelta
 import pytz
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "https://herrynwf.github.io"}})
+CORS(app, resources={r"/*": {"origins": ["https://herrynwf.github.io", "http://localhost:8000", "http://127.0.0.1:8000"]}})
 
 # Configuration for simulation testing
-SIMULATION_MODE = False  # Set to True for testing, False for production
-SIMULATION_DATE = "2025-09-29 15:30:00"  # Sep 10, 3:30 PM ET (within past 30 days, market open)
+SIMULATION_MODE = True  # Set to True for testing, False for production
+SIMULATION_DATE = "2025-10-01 10:54:00"  # Sep 10, 3:30 PM ET (within past 30 days, market open)
 
 def get_current_time():
     """Get current time (real or simulated)"""
@@ -108,198 +108,770 @@ def get_market_status():
             'current_time': now_et.strftime(f'%Y-%m-%d %H:%M:%S ET ({weekday_names[weekday]})')
         }
 
-def get_today_930am_volume(symbol):
-    """Get today's 9:30am-10:00am volume (simplified version)"""
+def get_or_high(symbol):
+
+    """Get today's Opening Range (9:30-9:50am) High price from 5-min bars"""
     
     try:
+        now_et = get_current_time()
         market_status = get_market_status()
         
-        # Case 3: Market closed
+        # Market closed - no OR data
         if market_status['status'] == 'market_closed':
             return {
-                'success': False, 
-                'error': 'Market closed - 9:30am-10:00am volume not available',
+                'success': False,
                 'status': 'market_closed',
-                'countdown': market_status.get('countdown', '')
+                'or_high': None,
+                'message': 'Market closed'
             }
         
-        # Case 1: Data not ready yet
-        if market_status['status'] == 'data_pending':
+        # Before 9:50am - OR not complete
+        or_complete_time = now_et.replace(hour=9, minute=50, second=0, microsecond=0)
+        if now_et < or_complete_time:
             return {
-                'success': False, 
-                'error': '⏳ 9:30am-10:00am volume data updating, please try later',
-                'status': 'data_pending'
+                'success': False,
+                'status': 'pending',
+                'or_high': None,
+                'message': 'OR data pending (before 9:50am)'
             }
         
-        # Case 2: Data should be available, try to fetch
-        now_et = get_current_time()
-        
-        # Today's start time
+        # Fetch 5m interval data for today
         today_start = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
-        
         period1 = int(today_start.timestamp())
         period2 = int(now_et.timestamp())
         
         url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
-        
         params = {
             'period1': period1,
             'period2': period2,
-            'interval': '30m',
+            'interval': '5m',
             'includePrePost': 'true',
             'events': 'div,split,earn',
             'lang': 'en-US',
             'region': 'US'
         }
         
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
         
         response = requests.get(url, params=params, headers=headers, timeout=10)
-        print(f"API URL: {response.url}")
-        print(f"Response status: {response.status_code}")
-        print(f"Response text (first 200 chars): {response.text[:200]}")
         response.raise_for_status()
-        
         data = response.json()
         
         if 'chart' not in data or not data['chart']['result']:
-            return {'success': False, 'error': 'Unable to fetch today\'s data', 'status': 'api_error'}
+            return {'success': False, 'status': 'error', 'or_high': None, 'message': 'API error'}
+        
+        chart_data = data['chart']['result'][0]
+        timestamps = chart_data['timestamp']
+        highs = chart_data['indicators']['quote'][0]['high']
+        
+        # Collect 9:30-9:50 highs (4 bars: 9:30, 9:35, 9:40, 9:45)
+        or_highs = []
+        
+        for i, timestamp in enumerate(timestamps):
+            if highs[i] is None:
+                continue
+                
+            dt = datetime.fromtimestamp(timestamp, tz=pytz.timezone('America/New_York'))
+            
+            # Check if it's today and in 9:30-9:50 range
+            if (dt.date() == now_et.date() and 
+                dt.hour == 9 and 
+                dt.minute >= 30 and dt.minute < 50):
+                
+                or_highs.append({
+                    'time': dt.strftime('%H:%M'),
+                    'high': float(highs[i])
+                })
+                print(f"Found {dt.strftime('%H:%M')} high: ${highs[i]:.2f}")
+        
+        if len(or_highs) == 0:
+            return {'success': False, 'status': 'not_found', 'or_high': None, 'message': 'OR data not found'}
+        
+        # Get max high from 4 bars
+        or_high = max(bar['high'] for bar in or_highs)
+        print(f"OR High (9:30-9:50): ${or_high:.2f} from {len(or_highs)} bars")
+        
+        return {
+            'success': True,
+            'status': 'available',
+            'or_high': or_high,
+            'message': f'OR High from {len(or_highs)} bars (9:30-9:50)'
+        }
+        
+    except Exception as e:
+        return {'success': False, 'status': 'error', 'or_high': None, 'message': str(e)}
+
+def check_price_breakout(symbol, or_high):
+    """Check if any close price between 9:50-10:20 breaks OR High"""
+    
+    try:
+        now_et = get_current_time()
+        market_status = get_market_status()
+        
+        # Market closed
+        if market_status['status'] == 'market_closed':
+            return {
+                'success': False,
+                'status': 'market_closed',
+                'breakout': 'N/A',
+                'message': 'Market closed'
+            }
+        
+        # Before 9:50am
+        breakout_start = now_et.replace(hour=9, minute=50, second=0, microsecond=0)
+        if now_et < breakout_start:
+            return {
+                'success': False,
+                'status': 'pending',
+                'breakout': 'Pending',
+                'message': 'Breakout window not started (before 9:50am)'
+            }
+        
+        # Determine check end time (min of now or 10:20)
+        breakout_end = now_et.replace(hour=10, minute=20, second=0, microsecond=0)
+        check_until = min(now_et, breakout_end)
+        
+        # Fetch 1m interval data
+        period1 = int(breakout_start.timestamp())
+        period2 = int(check_until.timestamp())
+        
+        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        params = {
+            'period1': period1,
+            'period2': period2,
+            'interval': '1m',
+            'includePrePost': 'true',
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'chart' not in data or not data['chart']['result']:
+            return {'success': False, 'status': 'error', 'breakout': 'Error', 'message': 'API error'}
+        
+        chart_data = data['chart']['result'][0]
+        timestamps = chart_data['timestamp']
+        closes = chart_data['indicators']['quote'][0]['close']
+        
+        # Check any close >= OR High
+        for i, timestamp in enumerate(timestamps):
+            if closes[i] is None:
+                continue
+                
+            close_price = float(closes[i])
+            
+            if close_price >= or_high:
+                dt = datetime.fromtimestamp(timestamp, tz=pytz.timezone('America/New_York'))
+                print(f"Breakout detected at {dt.strftime('%H:%M')}: ${close_price:.2f} >= ${or_high:.2f}")
+                
+                return {
+                    'success': True,
+                    'status': 'pass',
+                    'breakout': 'Pass',
+                    'breakout_time': dt.strftime('%H:%M'),
+                    'breakout_price': close_price,
+                    'message': f'Breakout at {dt.strftime("%H:%M")}'
+                }
+        
+        # No breakout found
+        return {
+            'success': True,
+            'status': 'fail',
+            'breakout': 'Fail',
+            'message': 'No breakout detected (9:50-10:20)'
+        }
+        
+    except Exception as e:
+        return {'success': False, 'status': 'error', 'breakout': 'Error', 'message': str(e)}
+        
+def get_5min_volumes(symbol):
+    """Get today's 5-min volumes from 9:30-10:20"""
+    
+    try:
+        now_et = get_current_time()
+        market_status = get_market_status()
+        
+        # Market closed - get historical data
+        if market_status['status'] == 'market_closed':
+            fetch_until = now_et.replace(hour=10, minute=20, second=0, microsecond=0)
+        else:
+            # Market open - fetch until current time or 10:20
+            fetch_until = min(now_et, now_et.replace(hour=10, minute=20, second=0, microsecond=0))
+        
+        # Fetch from 9:30
+        start_time = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+        period1 = int(start_time.timestamp())
+        period2 = int(fetch_until.timestamp())
+        
+        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        params = {
+            'period1': period1,
+            'period2': period2,
+            'interval': '5m',
+            'includePrePost': 'true',
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'chart' not in data or not data['chart']['result']:
+            return {'success': False, 'error': 'API error'}
         
         chart_data = data['chart']['result'][0]
         timestamps = chart_data['timestamp']
         volumes = chart_data['indicators']['quote'][0]['volume']
         
-        # Find today's 9:30am volume
+        # Collect 5-min volumes
+        volume_data = []
         for i, timestamp in enumerate(timestamps):
             if volumes[i] is None or volumes[i] == 0:
                 continue
                 
             dt = datetime.fromtimestamp(timestamp, tz=pytz.timezone('America/New_York'))
             
-            # Check if it's today's first trading period
-            if (dt.date() == now_et.date() and 
-                dt.hour == 9 and dt.minute >= 30):
-                
-                volume = int(volumes[i])
-                print(f"Found today's 9:30am-10:00am volume: {volume:,}")
-                
-                return {
-                    'success': True,
-                    'volume': volume,
-                    'time': '9:30am-10:00am',
-                    'date': dt.strftime('%b %d'),
-                    'status': 'data_available'
-                }
+            if dt.date() == now_et.date() and dt.hour >= 9 and dt.hour < 11:
+                volume_data.append({
+                    'time': dt.strftime('%H:%M'),
+                    'timestamp': timestamp,
+                    'volume': int(volumes[i])
+                })
+                print(f"Found {dt.strftime('%H:%M')} volume: {volumes[i]:,.0f}")
         
-        return {'success': False, 'error': 'Today\'s 9:30am-10:00am data not found', 'status': 'no_data'}
+        return {
+            'success': True,
+            'volumes': volume_data
+        }
         
     except Exception as e:
-        return {'success': False, 'error': str(e), 'status': 'error'}
+        return {'success': False, 'error': str(e)}
 
-def get_historical_volumes_real(symbol):
-    """Get real past 5 days 9:30am-10:00am volume (excluding today)"""
+def get_historical_5min_volumes(symbol, days_back=5):
+    """Get past 5 days 5-min volumes for comparison"""
     
     try:
         now_et = get_current_time()
         
-        # Calculate start date: go back 10 days to ensure we get 5 trading days excluding today
+        # Go back 10 days to ensure we get 5 trading days
         start_date = now_et - timedelta(days=10)
-        
-        # Use current time for end date
         period1 = int(start_date.timestamp())
         period2 = int(now_et.timestamp())
         
         url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
-        
         params = {
             'period1': period1,
             'period2': period2,
-            'interval': '30m',
+            'interval': '5m',
             'includePrePost': 'true',
             'events': 'div,split,earn',
             'lang': 'en-US',
             'region': 'US'
         }
         
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-        
-        print(f"Fetching {symbol} historical data (excluding today)...")
-        print(f"Time range: {start_date.strftime('%Y-%m-%d')} to {now_et.strftime('%Y-%m-%d')}")
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
         
         response = requests.get(url, params=params, headers=headers, timeout=10)
         response.raise_for_status()
-        
         data = response.json()
         
         if 'chart' not in data or not data['chart']['result']:
-            return {'success': False, 'error': '❌ Yahoo API returned invalid data'}
+            return {'success': False, 'error': 'API error'}
         
         chart_data = data['chart']['result'][0]
         timestamps = chart_data['timestamp']
         volumes = chart_data['indicators']['quote'][0]['volume']
         
-        print(f"Retrieved {len(timestamps)} data points")
+        # Organize by date and time slot
+        volume_by_slot = {}  # {time_slot: [vol1, vol2, vol3, vol4, vol5]}
         
-        volumes_930am = extract_930am_volumes(timestamps, volumes, pytz.timezone('America/New_York'))
+        for i, timestamp in enumerate(timestamps):
+            if volumes[i] is None or volumes[i] == 0:
+                continue
+                
+            dt = datetime.fromtimestamp(timestamp, tz=pytz.timezone('America/New_York'))
+            time_slot = dt.strftime('%H:%M')
+            date_str = dt.strftime('%Y-%m-%d')
+            
+            # Only collect 9:30-10:20 slots, exclude today
+            if (dt.hour >= 9 and dt.hour < 11 and 
+                dt.date() != now_et.date()):
+                
+                if time_slot not in volume_by_slot:
+                    volume_by_slot[time_slot] = []
+                
+                volume_by_slot[time_slot].append({
+                    'date': date_str,
+                    'volume': int(volumes[i])
+                })
+        
+        # Calculate average for each slot (take most recent 5 days)
+        slot_averages = {}
+        for time_slot, data_list in volume_by_slot.items():
+            # Sort by date and take last 5
+            data_list.sort(key=lambda x: x['date'], reverse=True)
+            recent_5 = data_list[:5]
+            
+            if len(recent_5) > 0:
+                avg_volume = sum(d['volume'] for d in recent_5) / len(recent_5)
+                slot_averages[time_slot] = {
+                    'average': int(avg_volume),
+                    'count': len(recent_5),
+                    'data': recent_5
+                }
+                print(f"Slot {time_slot} avg: {int(avg_volume):,} from {len(recent_5)} days")
         
         return {
             'success': True,
-            'volumes_930am': volumes_930am,
-            'data_points': len(volumes_930am)
+            'slot_averages': slot_averages
         }
         
-    except requests.exceptions.RequestException as e:
-        return {'success': False, 'error': f'❌ API request failed: {str(e)}'}
     except Exception as e:
-        return {'success': False, 'error': f'❌ Data processing error: {str(e)}'}
+        return {'success': False, 'error': str(e)}
 
-def extract_930am_volumes(timestamps, volumes, et_tz):
-    """Extract each day's 9:30am volume data"""
+def check_volume_breakout_dynamic(symbol):
+    """Check if any 5-min volume from 9:30-10:20 exceeds 1.5x historical average"""
     
-    volumes_930am = []
-    daily_data = {}
-    
-    for i, timestamp in enumerate(timestamps):
-        if volumes[i] is None or volumes[i] == 0:
-            continue
+    try:
+        now_et = get_current_time()
+        market_status = get_market_status()
+        
+        # Before 9:35 - no complete 5-min bar yet
+        first_bar_complete = now_et.replace(hour=9, minute=35, second=0, microsecond=0)
+        if market_status['status'] != 'market_closed' and now_et < first_bar_complete:
+            return {
+                'success': False,
+                'status': 'pending',
+                'signal': 'Pending',
+                'message': 'Waiting for first 5-min bar (9:35)'
+            }
+        
+        # Market closed - return N/A
+        if market_status['status'] == 'market_closed':
+            return {
+                'success': False,
+                'status': 'market_closed',
+                'signal': 'N/A',
+                'message': 'Market closed'
+            }
+        
+        # Get today's 5-min volumes
+        today_result = get_5min_volumes(symbol)
+        if not today_result['success']:
+            return {
+                'success': False,
+                'status': 'error',
+                'signal': 'Error',
+                'message': today_result.get('error', 'Unknown error')
+            }
+        
+        # Get historical averages
+        historical_result = get_historical_5min_volumes(symbol)
+        if not historical_result['success']:
+            return {
+                'success': False,
+                'status': 'error',
+                'signal': 'Error',
+                'message': historical_result.get('error', 'Unknown error')
+            }
+        
+        today_volumes = today_result.get('volumes', [])
+        slot_averages = historical_result.get('slot_averages', {})
+        
+        if not today_volumes:
+            return {
+                'success': False,
+                'status': 'error',
+                'signal': 'Error',
+                'message': 'No volume data available'
+            }
+        
+        # Check each time slot
+        for vol_data in today_volumes:
+            time_slot = vol_data['time']
+            today_vol = vol_data['volume']
             
-        dt = datetime.fromtimestamp(timestamp, tz=et_tz)
-        date_str = dt.strftime('%Y-%m-%d')
+            if time_slot in slot_averages:
+                avg_vol = slot_averages[time_slot]['average']
+                threshold = avg_vol * 1.5
+                
+                if today_vol >= threshold:
+                    ratio = today_vol / avg_vol if avg_vol > 0 else 0
+                    print(f"Volume breakout at {time_slot}: {today_vol:,} >= {int(threshold):,}")
+                    
+                    return {
+                        'success': True,
+                        'status': 'pass',
+                        'signal': 'Pass',
+                        'time_slot': time_slot,
+                        'today_volume': today_vol,
+                        'average_volume': avg_vol,
+                        'threshold': int(threshold),
+                        'ratio': round(ratio, 2),
+                        'message': f'Volume breakout at {time_slot}'
+                    }
         
-        # Only process normal trading hours (9:30am-4:00pm)
-        if dt.hour >= 9 and dt.hour < 16:
-            if date_str not in daily_data:
-                daily_data[date_str] = []
-            daily_data[date_str].append({
-                'time': dt.strftime('%H:%M'),
-                'volume': int(volumes[i]),
-                'timestamp': timestamp
-            })
+        # No breakout found
+        return {
+            'success': True,
+            'status': 'fail',
+            'signal': 'Fail',
+            'message': 'No 5-min volume breakout detected (9:30-10:20)'
+        }
+        
+    except Exception as e:
+        print(f"Error in check_volume_breakout_dynamic: {str(e)}")
+        return {
+            'success': False,
+            'status': 'error',
+            'signal': 'Error',
+            'message': str(e)
+        }
+
+def calculate_vwap(symbol, target_time):
+    """Calculate VWAP from 9:30 to target_time using 1-min data"""
     
-    # Find first trading period (9:30am) volume for each day
-    for date_str, day_volumes in daily_data.items():
-        day_volumes.sort(key=lambda x: x['timestamp'])
-        first_trading_volume = day_volumes[0]
+    try:
+        now_et = get_current_time()
         
-        volumes_930am.append({
-            'date': date_str,
-            'time': first_trading_volume['time'],
-            'volume': first_trading_volume['volume'],
-            'timestamp': first_trading_volume['timestamp'],
-            'date_formatted': datetime.fromtimestamp(first_trading_volume['timestamp'], tz=et_tz).strftime('%b %d')
-        })
+        # Fetch 1-min data from 9:30 to target time
+        start_time = target_time.replace(hour=9, minute=30, second=0, microsecond=0)
         
-        print(f"Found {date_str} {first_trading_volume['time']}: {first_trading_volume['volume']:,}")
+        period1 = int(start_time.timestamp())
+        period2 = int(target_time.timestamp())
+        
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+        params = {
+            'period1': period1,
+            'period2': period2,
+            'interval': '1m',
+            'includePrePost': 'false',  # 只要正常交易時段
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'chart' not in data or not data['chart']['result']:
+            return {'success': False, 'vwap': None, 'error': 'API error'}
+        
+        chart_data = data['chart']['result'][0]
+        timestamps = chart_data['timestamp']
+        highs = chart_data['indicators']['quote'][0]['high']
+        lows = chart_data['indicators']['quote'][0]['low']
+        closes = chart_data['indicators']['quote'][0]['close']
+        volumes = chart_data['indicators']['quote'][0]['volume']
+        
+        # Calculate VWAP
+        cumulative_tpv = 0  # Typical Price × Volume
+        cumulative_volume = 0
+        
+        for i in range(len(timestamps)):
+            if highs[i] is None or lows[i] is None or closes[i] is None or volumes[i] is None:
+                continue
+            if volumes[i] == 0:
+                continue
+            
+            typical_price = (highs[i] + lows[i] + closes[i]) / 3
+            cumulative_tpv += typical_price * volumes[i]
+            cumulative_volume += volumes[i]
+        
+        if cumulative_volume == 0:
+            return {'success': False, 'vwap': None, 'error': 'No volume data'}
+        
+        vwap = cumulative_tpv / cumulative_volume
+        
+        print(f"VWAP at {target_time.strftime('%H:%M')}: ${vwap:.4f} (Volume: {cumulative_volume:,})")
+        
+        return {
+            'success': True,
+            'vwap': round(vwap, 4),
+            'cumulative_volume': cumulative_volume
+        }
+        
+    except Exception as e:
+        print(f"Error calculating VWAP: {str(e)}")
+        return {'success': False, 'vwap': None, 'error': str(e)}
+
+def check_confirmation(symbol, or_high, breakout_time_str):
+    """Check if two consecutive 5-min bars after breakout are >= OR High"""
     
-    # Sort by date and take only recent 5 trading days
-    volumes_930am.sort(key=lambda x: x['timestamp'], reverse=True)
-    return volumes_930am[:5]
+    try:
+        now_et = get_current_time()
+        market_status = get_market_status()
+        
+        # Market closed - check historical data
+        if market_status['status'] == 'market_closed':
+            return check_confirmation_historical(symbol, or_high)
+        
+        # Parse breakout time to find corresponding 5-min bar
+        breakout_hour, breakout_minute = map(int, breakout_time_str.split(':'))
+        bar_minute = (breakout_minute // 5) * 5  # Round down to 5-min bar
+        breakout_bar_time = now_et.replace(hour=breakout_hour, minute=bar_minute, second=0, microsecond=0)
+        
+        # Start checking from NEXT bar after breakout bar
+        first_check_bar = breakout_bar_time + timedelta(minutes=5)
+        second_check_bar = first_check_bar + timedelta(minutes=5)
+        
+        # Check if we have enough time for second bar
+        if now_et < second_check_bar:
+            return {
+                'success': False,
+                'status': 'pending',
+                'confirmation': 'Pending',
+                'message': 'Waiting for confirmation bars'
+            }
+        
+        # Check if breakout is too late (after 10:20)
+        cutoff_time = now_et.replace(hour=10, minute=20, second=0, microsecond=0)
+        if breakout_bar_time > cutoff_time:
+            return {
+                'success': True,
+                'status': 'fail',
+                'confirmation': 'Fail',
+                'message': 'Breakout too late (after 10:20)'
+            }
+        
+        # Check if second bar exceeds 10:30
+        bar2_limit = now_et.replace(hour=10, minute=30, second=0, microsecond=0)
+        if second_check_bar > bar2_limit:
+            return {
+                'success': True,
+                'status': 'fail',
+                'confirmation': 'Fail',
+                'message': 'Confirmation window exceeds 10:30'
+            }
+        
+        # Fetch 5-min data from 9:50 to 10:30
+        start_time = now_et.replace(hour=9, minute=50, second=0, microsecond=0)
+        end_time = now_et.replace(hour=10, minute=30, second=0, microsecond=0)
+        period1 = int(start_time.timestamp())
+        period2 = int(min(now_et, end_time).timestamp())
+        
+        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        params = {
+            'period1': period1,
+            'period2': period2,
+            'interval': '5m',
+            'includePrePost': 'true',
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'chart' not in data or not data['chart']['result']:
+            return {'success': False, 'status': 'error', 'confirmation': 'Error', 'message': 'API error'}
+        
+        chart_data = data['chart']['result'][0]
+        timestamps = chart_data['timestamp']
+        closes = chart_data['indicators']['quote'][0]['close']
+        
+        # Build list of 5-min bars
+        bars = []
+        for i, timestamp in enumerate(timestamps):
+            if closes[i] is None:
+                continue
+            dt = datetime.fromtimestamp(timestamp, tz=pytz.timezone('America/New_York'))
+            if dt.date() == now_et.date():
+                bars.append({
+                    'time': dt.strftime('%H:%M'),
+                    'timestamp': timestamp,
+                    'close': float(closes[i]),
+                    'datetime': dt
+                })
+        
+        # Find the two bars to check
+        bar1 = None
+        bar2 = None
+        
+        for bar in bars:
+            if bar['datetime'] == first_check_bar:
+                bar1 = bar
+            if bar['datetime'] == second_check_bar:
+                bar2 = bar
+        
+        if not bar1 or not bar2:
+            return {
+                'success': False,
+                'status': 'pending',
+                'confirmation': 'Pending',
+                'message': 'Waiting for confirmation bars'
+            }
+        
+# Check both bars >= OR High
+        bar1_pass = bar1['close'] >= or_high
+        bar2_pass = bar2['close'] >= or_high
+        
+        if not (bar1_pass and bar2_pass):
+            print(f"Confirmation Fail: Bar1 ${bar1['close']:.2f}, Bar2 ${bar2['close']:.2f} not both >= ${or_high:.2f}")
+            return {
+                'success': True,
+                'status': 'fail',
+                'confirmation': 'Fail',
+                'message': f"Bar closes not both >= OR High"
+            }
+        
+        # Calculate VWAP at bar1 and bar2 times
+        vwap1_result = calculate_vwap(symbol, bar1['datetime'])
+        vwap2_result = calculate_vwap(symbol, bar2['datetime'])
+        
+        if not vwap1_result['success'] or not vwap2_result['success']:
+            return {
+                'success': False,
+                'status': 'error',
+                'confirmation': 'Error',
+                'message': 'Failed to calculate VWAP'
+            }
+        
+        vwap1 = vwap1_result['vwap']
+        vwap2 = vwap2_result['vwap']
+        
+        # Check bar2.close >= VWAP2
+        bar2_above_vwap = bar2['close'] >= vwap2
+        
+        # Check VWAP slope > 0
+        vwap_slope_positive = vwap2 > vwap1
+        
+        if bar2_above_vwap and vwap_slope_positive:
+            print(f"Confirmation Pass: {bar1['time']} ${bar1['close']:.2f}, {bar2['time']} ${bar2['close']:.2f} >= ${or_high:.2f}")
+            print(f"VWAP Check Pass: Bar2 ${bar2['close']:.2f} >= VWAP2 ${vwap2:.4f}, VWAP slope: ${vwap1:.4f} → ${vwap2:.4f}")
+            return {
+                'success': True,
+                'status': 'pass',
+                'confirmation': 'Pass',
+                'vwap1': vwap1,
+                'vwap2': vwap2,
+                'message': f"Confirmed at {bar1['time']} and {bar2['time']} with VWAP support"
+            }
+        else:
+            fail_reasons = []
+            if not bar2_above_vwap:
+                fail_reasons.append(f"Bar2 ${bar2['close']:.2f} < VWAP2 ${vwap2:.4f}")
+            if not vwap_slope_positive:
+                fail_reasons.append(f"VWAP declining: ${vwap1:.4f} → ${vwap2:.4f}")
+            
+            print(f"Confirmation Fail: {'; '.join(fail_reasons)}")
+            return {
+                'success': True,
+                'status': 'fail',
+                'confirmation': 'Fail',
+                'vwap1': vwap1,
+                'vwap2': vwap2,
+                'message': f"VWAP conditions not met: {'; '.join(fail_reasons)}"
+            }
+        
+    except Exception as e:
+        print(f"Error in check_confirmation: {str(e)}")
+        return {'success': False, 'status': 'error', 'confirmation': 'Error', 'message': str(e)}
+
+def check_confirmation_historical(symbol, or_high):
+    """Check confirmation for closed market (historical data)"""
+    
+    try:
+        now_et = get_current_time()
+        
+        # Get today's 5-min data from 9:50-10:30
+        start_time = now_et.replace(hour=9, minute=50, second=0, microsecond=0)
+        end_time = now_et.replace(hour=10, minute=30, second=0, microsecond=0)
+        
+        period1 = int(start_time.timestamp())
+        period2 = int(end_time.timestamp())
+        
+        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        params = {
+            'period1': period1,
+            'period2': period2,
+            'interval': '5m',
+            'includePrePost': 'true',
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'chart' not in data or not data['chart']['result']:
+            return {'success': False, 'status': 'error', 'confirmation': 'Error', 'message': 'API error'}
+        
+        chart_data = data['chart']['result'][0]
+        timestamps = chart_data['timestamp']
+        closes = chart_data['indicators']['quote'][0]['close']
+        
+# Check any consecutive two bars >= OR High (must be within 10:30)
+        for i in range(len(timestamps) - 1):
+            if closes[i] is None or closes[i+1] is None:
+                continue
+            
+            close1 = float(closes[i])
+            close2 = float(closes[i+1])
+            
+            dt1 = datetime.fromtimestamp(timestamps[i], tz=pytz.timezone('America/New_York'))
+            dt2 = datetime.fromtimestamp(timestamps[i+1], tz=pytz.timezone('America/New_York'))
+            
+            # Ensure bar2 is within 10:30
+            if dt2.hour > 10 or (dt2.hour == 10 and dt2.minute > 30):
+                continue
+            
+            # Check both bars >= OR High
+            if close1 >= or_high and close2 >= or_high:
+                # Calculate VWAP at both times
+                vwap1_result = calculate_vwap(symbol, dt1)
+                vwap2_result = calculate_vwap(symbol, dt2)
+                
+                if vwap1_result['success'] and vwap2_result['success']:
+                    vwap1 = vwap1_result['vwap']
+                    vwap2 = vwap2_result['vwap']
+                    
+                    # Check VWAP conditions
+                    if close2 >= vwap2 and vwap2 > vwap1:
+                        print(f"Historical Confirmation Pass: {dt1.strftime('%H:%M')} and {dt2.strftime('%H:%M')} with VWAP support")
+                        return {
+                            'success': True,
+                            'status': 'pass',
+                            'confirmation': 'Pass',
+                            'vwap1': vwap1,
+                            'vwap2': vwap2,
+                            'message': f"Confirmed at {dt1.strftime('%H:%M')} and {dt2.strftime('%H:%M')} with VWAP support"
+                        }
+        
+        return {
+            'success': True,
+            'status': 'fail',
+            'confirmation': 'Fail',
+            'message': 'No consecutive bars meet all conditions (9:50-10:30)'
+        }
+        
+    except Exception as e:
+        print(f"Error in check_confirmation_historical: {str(e)}")
+        return {'success': False, 'status': 'error', 'confirmation': 'Error', 'message': str(e)}
 
 @app.route('/analyze', methods=['POST'])
+
 def analyze_stock():
     stock_symbol = request.json.get('symbol', '').upper().strip()
     
@@ -323,122 +895,84 @@ def analyze_stock():
             'status': 'error'
         })
     
-    # Step 4: Get today's 9:30am volume data (simplified 3 cases)
-    today_930am_result = get_today_930am_volume(stock_symbol)
+# Step 4: Rule 1 - Dynamic 5-min Volume Breakout (9:30-10:20)
+    volume_result = check_volume_breakout_dynamic(stock_symbol)
     market_status = get_market_status()
     
-    # Only 2 cases for volume display: available or not available
-    if today_930am_result['success']:
-        # Case: Data available
-        current_volume_info = {
-            'volume': today_930am_result['volume'],
-            'display': f"{today_930am_result['volume']:,}",
-            'type': 'data_available',
-            'date': today_930am_result['date']
-        }
+    # Rule 2: Check Price Breakout
+    or_high_result = {'success': False, 'or_high': None, 'status': 'not_checked'}
+    breakout_result = {'success': False, 'breakout': 'N/A', 'status': 'not_checked'}
+    confirmation_result = {'success': False, 'confirmation': 'N/A', 'status': 'not_checked'}
+    
+    if volume_result.get('status') in ['pass', 'pending']:
+        or_high_result = get_or_high(stock_symbol)
+        
+        if or_high_result['success']:
+            breakout_result = check_price_breakout(stock_symbol, or_high_result['or_high'])
+            
+            # Rule 3: Check Confirmation (only if Rule 2 passes)
+            if breakout_result['status'] == 'pass':
+                confirmation_result = check_confirmation(
+                    stock_symbol, 
+                    or_high_result['or_high'],
+                    breakout_result.get('breakout_time')
+                )
+    
+    # Determine final signal
+    final_signal = 'HOLD'
+    final_explanation = ''
+    
+    if volume_result['status'] == 'pass':
+        if breakout_result['status'] == 'pass':
+            if confirmation_result['status'] == 'pass':
+                final_signal = 'BUY'
+                final_explanation = f"All Rules Pass. Volume: {volume_result['message']} | Breakout: {breakout_result['message']} | Confirmation: {confirmation_result['message']}"
+            elif confirmation_result['status'] == 'fail':
+                final_signal = 'HOLD'
+                final_explanation = f"Rules 1+2 Pass, Rule 3 Fail. {volume_result['message']} | {confirmation_result['message']}"
+            elif confirmation_result['status'] == 'pending':
+                final_signal = 'HOLD'
+                final_explanation = f"Rules 1+2 Pass, Rule 3 Pending. {volume_result['message']} | {confirmation_result['message']}"
+        elif breakout_result['status'] == 'fail':
+            final_signal = 'HOLD'
+            final_explanation = f"Rule 1 Pass, Rule 2 Fail. {volume_result['message']} | {breakout_result['message']}"
+        elif breakout_result['status'] == 'pending':
+            final_signal = 'HOLD'
+            final_explanation = f"Rule 1 Pass, Rule 2 Pending. {volume_result['message']} | {breakout_result['message']}"
+    elif volume_result['status'] == 'fail':
+        final_signal = 'HOLD'
+        final_explanation = f"Rule 1 Fail. {volume_result['message']}"
+    elif volume_result['status'] == 'pending':
+        final_signal = 'HOLD'
+        final_explanation = f"Rule 1 Pending. {volume_result['message']}"
     else:
-        # Case: Data not available (any reason)
-        current_volume_info = {
-            'volume': 0,
-            'display': "Not available",
-            'type': 'not_available',
-            'reason': today_930am_result['error']
-        }
-    
-    print(f"Current volume status: {current_volume_info}")
-    
-    # Step 5: Get historical 5-day volume
-    historical_result = get_historical_volumes_real(stock_symbol)
-    
-    if not historical_result['success']:
-        return jsonify({
-            'symbol': stock_symbol,
-            'message': historical_result['error'],
-            'status': 'error'
-        })
-    
-    # Extract volume numbers
-    historical_volumes_data = historical_result['volumes_930am']
-    historical_volumes = [item['volume'] for item in historical_volumes_data]
-    
-    print(f"Historical volumes: {historical_volumes}")
-    
-    # Calculate signal (only when data is available)
-    if current_volume_info['type'] == 'not_available':
-        signal_result = {
-            'signal': 'N/A',
-            'explanation': current_volume_info['reason'],
-            'five_day_average': int(sum(historical_volumes) / len(historical_volumes)) if historical_volumes else 0,
-            'threshold': 0,
-            'ratio': 0
-        }
-        current_volume = 0
-    else:
-        current_volume = current_volume_info['volume']
-        signal_result = calculate_volume_signal(current_volume, historical_volumes)
-    
-    print(f"Signal result: {signal_result}")
+        final_signal = 'Error'
+        final_explanation = volume_result.get('message', 'Unknown error')
     
     return jsonify({
         'symbol': stock_symbol,
         'message': f'✅ {stock_symbol} analysis completed',
-        'signal': signal_result['signal'],
-        'current_volume': current_volume,
-        'current_volume_display': current_volume_info['display'],
-        'current_volume_type': current_volume_info['type'],
-        'five_day_average': signal_result['five_day_average'],
-        'threshold': signal_result['threshold'],
-        'ratio': signal_result['ratio'],
-        'explanation': signal_result['explanation'],
-        'historical_volumes': historical_volumes,
-        'historical_details': historical_volumes_data,
+        'signal': final_signal,
+        'volume_status': volume_result.get('status'),
+        'volume_time_slot': volume_result.get('time_slot'),
+        'volume_today': volume_result.get('today_volume'),
+        'volume_average': volume_result.get('average_volume'),
+        'volume_threshold': volume_result.get('threshold'),
+        'volume_ratio': volume_result.get('ratio'),
+        'or_high': or_high_result.get('or_high'),
+        'or_high_status': or_high_result.get('status'),
+        'breakout': breakout_result.get('breakout'),
+        'breakout_status': breakout_result.get('status'),
+        'breakout_message': breakout_result.get('message'),
+        'breakout_price': breakout_result.get('breakout_price'),
+        'confirmation': confirmation_result.get('confirmation'),
+        'confirmation_status': confirmation_result.get('status'),
+        'confirmation_message': confirmation_result.get('message'),
+        'explanation': final_explanation,
         'market_status': market_status,
         'simulation_mode': SIMULATION_MODE,
         'status': 'success'
     })
-
-def calculate_volume_signal(current_volume, historical_volumes):
-    """Calculate volume signal"""
-    
-    # Calculate past 5-day average volume
-    if len(historical_volumes) == 0:
-        return {
-            'signal': 'ERROR',
-            'explanation': 'No historical data',
-            'five_day_average': 0,
-            'threshold': 0,
-            'ratio': 0
-        }
-    
-    five_day_average = sum(historical_volumes) / len(historical_volumes)
-    
-    # Calculate 1.5x threshold
-    threshold = five_day_average * 1.5
-    
-    # Calculate ratio of current volume to average
-    ratio = current_volume / five_day_average if five_day_average > 0 else 0
-    
-    # Determine signal
-    if current_volume >= threshold:
-        signal = 'BUY'
-        explanation = f'Today\'s volume {current_volume:,} exceeds threshold {int(threshold):,} (1.5x average)'
-    else:
-        signal = 'HOLD'
-        explanation = f'Today\'s volume {current_volume:,} below threshold {int(threshold):,} (1.5x average)'
-    
-    print(f"Calculation result: {signal}")
-    print(f"Today's volume: {current_volume:,}")
-    print(f"5-day average: {int(five_day_average):,}")
-    print(f"1.5x threshold: {int(threshold):,}")
-    print(f"Ratio: {ratio:.2f}x")
-    
-    return {
-        'signal': signal,
-        'explanation': explanation,
-        'five_day_average': int(five_day_average),
-        'threshold': int(threshold),
-        'ratio': round(ratio, 2)
-    }
 
 def validate_stock_symbol(symbol):
     """Validate US stock symbol format"""
