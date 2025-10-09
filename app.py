@@ -12,8 +12,8 @@ app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": ["https://herrynwf.github.io", "http://localhost:8000", "http://127.0.0.1:8000"]}})
 
 # Configuration for simulation testing
-SIMULATION_MODE = False  # Set to True for testing, False for production
-SIMULATION_DATE = "2025-10-01 10:54:00"  # Sep 10, 3:30 PM ET (within past 30 days, market open)
+SIMULATION_MODE = True  # Set to True for testing, False for production
+SIMULATION_DATE = "2025-10-08 15:54:00"  # Sep 10, 3:30 PM ET (within past 30 days, market open)
 
 def get_current_time():
     """Get current time (real or simulated)"""
@@ -140,7 +140,7 @@ def get_or_high(symbol):
         period1 = int(today_start.timestamp())
         period2 = int(now_et.timestamp())
         
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         params = {
             'period1': period1,
             'period2': period2,
@@ -235,7 +235,7 @@ def check_price_breakout(symbol, or_high):
         period1 = int(breakout_start.timestamp())
         period2 = int(check_until.timestamp())
         
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         params = {
             'period1': period1,
             'period2': period2,
@@ -309,7 +309,7 @@ def get_5min_volumes(symbol):
         period1 = int(start_time.timestamp())
         period2 = int(fetch_until.timestamp())
         
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         params = {
             'period1': period1,
             'period2': period2,
@@ -368,7 +368,7 @@ def get_historical_5min_volumes(symbol, days_back=5):
         period1 = int(start_date.timestamp())
         period2 = int(now_et.timestamp())
         
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         params = {
             'period1': period1,
             'period2': period2,
@@ -663,7 +663,7 @@ def check_confirmation(symbol, or_high, breakout_time_str):
         period1 = int(start_time.timestamp())
         period2 = int(min(now_et, end_time).timestamp())
         
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         params = {
             'period1': period1,
             'period2': period2,
@@ -798,7 +798,7 @@ def check_confirmation_historical(symbol, or_high):
         period1 = int(start_time.timestamp())
         period2 = int(end_time.timestamp())
         
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         params = {
             'period1': period1,
             'period2': period2,
@@ -869,6 +869,147 @@ def check_confirmation_historical(symbol, or_high):
     except Exception as e:
         print(f"Error in check_confirmation_historical: {str(e)}")
         return {'success': False, 'status': 'error', 'confirmation': 'Error', 'message': str(e)}
+
+def check_sell_signal(symbol):
+    """Check if current price breaks below recent two 5-min bars low"""
+    
+    try:
+        now_et = get_current_time()
+        market_status = get_market_status()
+        
+        # Market closed - no sell check
+        if market_status['status'] == 'market_closed':
+            return {
+                'success': False,
+                'sell_signal': False,
+                'message': 'Market closed'
+            }
+        
+        # Need at least two complete 5-min bars (after 9:40)
+        min_time = now_et.replace(hour=9, minute=40, second=0, microsecond=0)
+        if now_et < min_time:
+            return {
+                'success': False,
+                'sell_signal': False,
+                'message': 'Not enough data (before 9:40)'
+            }
+        
+        # Get latest 1-min close price
+        one_min_ago = now_et - timedelta(minutes=1)
+        period1_1m = int(one_min_ago.timestamp())
+        period2_1m = int(now_et.timestamp())
+        
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+        params_1m = {
+            'period1': period1_1m,
+            'period2': period2_1m,
+            'interval': '1m',
+            'includePrePost': 'false',
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        
+        response_1m = requests.get(url, params=params_1m, headers=headers, timeout=10)
+        response_1m.raise_for_status()
+        data_1m = response_1m.json()
+        
+        if 'chart' not in data_1m or not data_1m['chart']['result']:
+            return {'success': False, 'sell_signal': False, 'message': 'Failed to get 1-min data'}
+        
+        chart_1m = data_1m['chart']['result'][0]
+        closes_1m = chart_1m['indicators']['quote'][0]['close']
+        
+        # Get latest close
+        latest_close = None
+        for close in reversed(closes_1m):
+            if close is not None:
+                latest_close = float(close)
+                break
+        
+        if latest_close is None:
+            return {'success': False, 'sell_signal': False, 'message': 'No recent close price'}
+        
+        # Get recent two complete 5-min bars
+        # Current 5-min bar start time
+        current_5min_bar = now_et.replace(minute=(now_et.minute // 5) * 5, second=0, microsecond=0)
+        
+        # Previous two complete bars
+        bar1_time = current_5min_bar - timedelta(minutes=5)  # Most recent complete
+        bar2_time = current_5min_bar - timedelta(minutes=10)  # Second recent complete
+        
+        # Fetch 5-min data
+        start_5m = bar2_time
+        period1_5m = int(start_5m.timestamp())
+        period2_5m = int(now_et.timestamp())
+        
+        params_5m = {
+            'period1': period1_5m,
+            'period2': period2_5m,
+            'interval': '5m',
+            'includePrePost': 'false',
+            'events': 'div,split,earn',
+            'lang': 'en-US',
+            'region': 'US'
+        }
+        
+        response_5m = requests.get(url, params=params_5m, headers=headers, timeout=10)
+        response_5m.raise_for_status()
+        data_5m = response_5m.json()
+        
+        if 'chart' not in data_5m or not data_5m['chart']['result']:
+            return {'success': False, 'sell_signal': False, 'message': 'Failed to get 5-min data'}
+        
+        chart_5m = data_5m['chart']['result'][0]
+        timestamps_5m = chart_5m['timestamp']
+        lows_5m = chart_5m['indicators']['quote'][0]['low']
+        
+        # Find the two bars
+        bar1_low = None
+        bar2_low = None
+        
+        for i, timestamp in enumerate(timestamps_5m):
+            if lows_5m[i] is None:
+                continue
+            
+            dt = datetime.fromtimestamp(timestamp, tz=pytz.timezone('America/New_York'))
+            
+            if dt == bar1_time:
+                bar1_low = float(lows_5m[i])
+            if dt == bar2_time:
+                bar2_low = float(lows_5m[i])
+        
+        if bar1_low is None or bar2_low is None:
+            return {'success': False, 'sell_signal': False, 'message': 'Missing 5-min bar data'}
+        
+        # Check sell condition
+        min_low = min(bar1_low, bar2_low)
+        sell_triggered = latest_close < min_low
+        
+        if sell_triggered:
+            print(f"SELL triggered: Close ${latest_close:.2f} < Min Low ${min_low:.2f} (Bar1: ${bar1_low:.2f}, Bar2: ${bar2_low:.2f})")
+            return {
+                'success': True,
+                'sell_signal': True,
+                'sell_price': latest_close,
+                'sell_time': now_et.strftime('%H:%M'),
+                'bar1_low': bar1_low,
+                'bar2_low': bar2_low,
+                'min_low': min_low,
+                'message': f'SELL at ${latest_close:.2f} (10:12)'
+            }
+        else:
+            return {
+                'success': True,
+                'sell_signal': False,
+                'message': f'No sell signal (Close ${latest_close:.2f} >= Min Low ${min_low:.2f})'
+            }
+        
+    except Exception as e:
+        print(f"Error in check_sell_signal: {str(e)}")
+        return {'success': False, 'sell_signal': False, 'message': str(e)}
 
 @app.route('/analyze', methods=['POST'])
 
@@ -949,6 +1090,9 @@ def analyze_stock():
         final_signal = 'Error'
         final_explanation = volume_result.get('message', 'Unknown error')
     
+# Check sell signal
+    sell_result = check_sell_signal(stock_symbol)
+    
     return jsonify({
         'symbol': stock_symbol,
         'message': f'✅ {stock_symbol} analysis completed',
@@ -968,6 +1112,10 @@ def analyze_stock():
         'confirmation': confirmation_result.get('confirmation'),
         'confirmation_status': confirmation_result.get('status'),
         'confirmation_message': confirmation_result.get('message'),
+        'sell_signal': sell_result.get('sell_signal', False),
+        'sell_price': sell_result.get('sell_price'),
+        'sell_time': sell_result.get('sell_time'),
+        'sell_message': sell_result.get('message'),
         'explanation': final_explanation,
         'market_status': market_status,
         'simulation_mode': SIMULATION_MODE,
